@@ -3813,6 +3813,10 @@ cmd_add_login() {
     if [[ -z "${new//[[:space:]]/}" || -z "$email" || -z "$uuid" ]]; then
         echo "❌ 로그인 결과를 받지 못했다 (rc=$rc)."; exit 1
     fi
+    # 브라우저에서 다른 계정으로 들어가면 그 계정이 대신 등록된다 — 적은 메일과 다르면 저장하지 않는다.
+    if [[ "$(tr '[:upper:]' '[:lower:]' <<<"$email")" != "$(tr '[:upper:]' '[:lower:]' <<<"$want")" ]]; then
+        echo "❌ 브라우저에서 $want 가 아닌 $email 로 로그인했다 — 저장하지 않았다. 브라우저에서 계정을 바꿔 다시 한다."; exit 1
+    fi
     if [[ "$(creds_owner "$new")" != "$uuid"$'\t'"$org" ]]; then
         echo "❌ 받은 토큰의 주인이 $email 이 아니다 — 저장하지 않았다."; exit 1
     fi
@@ -4540,6 +4544,46 @@ is_windows() {
     return 1
 }
 
+# Windows: tick(매분 sync·30분 갱신·자동 전환)과 손으로 하는 전환이 겹치지 않게 하는 잠금.
+# 겹치면 갱신이 회전시킨 토큰과 전환이 live 에 넣은 토큰이 엇갈려 「Login expired」가 난다.
+# flock 이 없어 mkdir 로 잡는다. 잡은 프로세스가 죽었거나 15분이 넘은 잠금은 치운다.
+readonly WIN_LOCK_DIR="$BACKUP_DIR/win-lock"
+win_lock() {  # $1 = 기다릴 초. 잡으면 0.
+    local wait="${1:-0}" start pid age
+    start=$(date +%s)
+    while ! mkdir "$WIN_LOCK_DIR" 2>/dev/null; do
+        pid=$(cat "$WIN_LOCK_DIR/pid" 2>/dev/null || true)
+        age=$(( $(date +%s) - $(stat -c %Y "$WIN_LOCK_DIR" 2>/dev/null || date +%s) ))
+        if { [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; } || (( age > 900 )); then
+            rm -rf "$WIN_LOCK_DIR"
+            continue
+        fi
+        (( $(date +%s) - start >= wait )) && return 1
+        sleep 2
+    done
+    echo $$ > "$WIN_LOCK_DIR/pid"
+}
+
+# 잠금을 잡고 명령을 돌린다. 명령이 exit 해도 풀리게 subshell 로 돌린다. 못 잡으면 75.
+win_run_locked() {
+    local wait="$1" rc=0
+    shift
+    win_lock "$wait" || return 75
+    ( "$@" ) || rc=$?
+    rm -rf "$WIN_LOCK_DIR"
+    return "$rc"
+}
+
+# 손으로 하는 전환: tick 이 돌고 있으면 끝날 때까지(최대 5분) 기다렸다가 한다.
+win_manual_switch() {
+    local rc=0
+    if ! is_windows; then "$@"; return; fi
+    [[ -d "$WIN_LOCK_DIR" ]] && echo "정기 점검(tick)이 돌고 있어 끝나면 전환한다…"
+    win_run_locked 300 "$@" || rc=$?
+    (( rc == 75 )) && echo "Error: 정기 점검이 5분 넘게 끝나지 않아 전환하지 않았다. 잠시 뒤 다시 한다."
+    return "$rc"
+}
+
 win_agent_install() {
     local wrapper git_bash vbs_win
     write_agent_wrapper
@@ -5165,17 +5209,18 @@ main() {
             cmd_list
             ;;
         --switch)
-            cmd_switch
+            win_manual_switch cmd_switch
             ;;
         --switch-to)
             shift
-            cmd_switch_to "$@"
+            win_manual_switch cmd_switch_to "$@"
             ;;
         --switch-lowest)
-            cmd_switch_lowest
+            win_manual_switch cmd_switch_lowest
             ;;
         --tick)
-            cmd_tick
+            # Windows: 손으로 하는 전환이 돌고 있으면 이번 분은 건너뛴다.
+            if is_windows; then win_run_locked 0 cmd_tick || true; else cmd_tick; fi
             ;;
         --unstick)
             cmd_unstick
